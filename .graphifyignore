@@ -1,0 +1,11 @@
+# Keep the graph on code + intent docs; skip data, binaries and build output
+node_modules/
+dist/
+dist-standalone/
+coverage/
+package-lock.json
+*.png
+*.svg
+*.ico
+*.webp
+*.jpg
