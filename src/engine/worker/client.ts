@@ -31,13 +31,21 @@ function failed(stepIndex: number, message: string, started: number, completed: 
   };
 }
 
+/*
+ * Bakes and analysis (detect, auto-decode, analyse, inspect, hints) each get a
+ * worker of their own. A worker handles one request at a time, so with one
+ * shared worker the analysis of a large input waited behind a slow bake, and
+ * stopping that bake meant restarting the worker the analysis was queued on.
+ * The analysis worker is only started once an input is large enough to need it.
+ */
 export function createEngineClient(create: () => WorkerLike | null) {
-  const channel = new WorkerChannel(create);
+  const bakes = new WorkerChannel(create);
+  const analysis = new WorkerChannel(create);
 
   /** Analysis requests: large inputs go to the worker, and run here if it cannot. */
   async function offload<T>(input: string, request: WorkerCall, local: () => Promise<T>): Promise<T> {
     if (input.length < WORKER_THRESHOLD) return local();
-    const call = channel.call<T>(request);
+    const call = analysis.call<T>(request);
     if (!call) return local();
     try {
       return await call.result;
@@ -67,7 +75,7 @@ export function createEngineClient(create: () => WorkerLike | null) {
         resolve(result);
       };
 
-      const call = channel.call<BakeResult>({ kind: 'bake', input, recipe }, (progress) => {
+      const call = bakes.call<BakeResult>({ kind: 'bake', input, recipe }, (progress) => {
         if (current) {
           const at = completed.indexOf(current.opId);
           if (at !== -1) completed.splice(at, 1);
@@ -76,7 +84,7 @@ export function createEngineClient(create: () => WorkerLike | null) {
         current = progress;
         clearTimeout(timer);
         timer = setTimeout(() => {
-          channel.cancel(call!.id);
+          bakes.cancel(call!.id);
           finish(
             failed(
               progress.stepIndex,
@@ -104,7 +112,7 @@ export function createEngineClient(create: () => WorkerLike | null) {
     });
   }
 
-  return { offload, bake, active: () => channel.active() };
+  return { offload, bake, active: () => bakes.active() || analysis.active() };
 }
 
 const client = createEngineClient(engineWorker);

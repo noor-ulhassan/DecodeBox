@@ -139,22 +139,58 @@ describe('engine worker client', () => {
     expect((await second).output).toBe('fine');
   });
 
-  it('moves other waiting requests to the new worker instead of dropping them', async () => {
+  it('moves a bake queued behind the stopped one to the new worker instead of dropping it', async () => {
+    const { client, workers } = setup();
+    const stuck = client.bake('a', recipe, neverLocal);
+    const queued = client.bake('b', recipe, neverLocal);
+    const [first, second] = workers[0]!.received;
+
+    workers[0]!.send({ id: first!.id, progress: step(0) });
+    await vi.advanceTimersByTimeAsync(5000 + WATCHDOG_GRACE_MS);
+    expect((await stuck).error).toBeDefined();
+
+    expect(workers[1]!.received).toEqual([second]);
+    workers[1]!.send({ id: second!.id, ok: true, result: done('next') });
+    expect((await queued).output).toBe('next');
+  });
+
+  it('answers analysis requests while a bake is stuck, on a worker of their own', async () => {
     const { client, workers } = setup();
     const large = 'x'.repeat(WORKER_THRESHOLD);
     const stuck = client.bake('a', recipe, neverLocal);
     const local = vi.fn(neverLocal);
     const detected = client.offload(large, { kind: 'detect', input: large }, local);
 
-    workers[0]!.send({ id: workers[0]!.request('bake').id, progress: step(0) });
-    await vi.advanceTimersByTimeAsync(5000 + WATCHDOG_GRACE_MS);
-    expect((await stuck).error).toBeDefined();
+    const [bakeWorker, analysisWorker] = workers;
+    expect(bakeWorker!.received.map((message) => message.kind)).toEqual(['bake']);
+    expect(analysisWorker!.received.map((message) => message.kind)).toEqual(['detect']);
 
-    const moved = workers[1]!.request('detect');
-    expect(workers[1]!.received).toHaveLength(1);
-    workers[1]!.send({ id: moved.id, ok: true, result: ['base64'] });
+    bakeWorker!.send({ id: bakeWorker!.request('bake').id, progress: step(0) });
+    await vi.advanceTimersByTimeAsync(1000);
+    analysisWorker!.send({ id: analysisWorker!.request('detect').id, ok: true, result: ['base64'] });
     expect(await detected).toEqual(['base64']);
+
+    await vi.advanceTimersByTimeAsync(4000 + WATCHDOG_GRACE_MS);
+    expect((await stuck).error).toBeDefined();
+    expect(bakeWorker!.terminated).toBe(true);
+    expect(analysisWorker!.terminated).toBe(false);
     expect(local).not.toHaveBeenCalled();
+  });
+
+  it('keeps an analysis request waiting when the bake worker is stopped', async () => {
+    const { client, workers } = setup();
+    const large = 'x'.repeat(WORKER_THRESHOLD);
+    const stuck = client.bake('a', recipe, neverLocal);
+    const analysed = client.offload(large, { kind: 'analyse', input: large }, neverLocal);
+    const [bakeWorker, analysisWorker] = workers;
+
+    bakeWorker!.send({ id: bakeWorker!.request('bake').id, progress: step(0) });
+    await vi.advanceTimersByTimeAsync(5000 + WATCHDOG_GRACE_MS);
+    await stuck;
+
+    expect(workers).toHaveLength(2);
+    analysisWorker!.send({ id: analysisWorker!.request('analyse').id, ok: true, result: 'report' });
+    expect(await analysed).toBe('report');
   });
 
   it('ignores a late answer from the terminated worker', async () => {
