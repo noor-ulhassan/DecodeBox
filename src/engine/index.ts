@@ -6,7 +6,7 @@ import type { Inspection, InspectOptions } from './inspect';
 import type { CtfOptions, CtfReport } from './ctf/types';
 import { bytesToLatin1 } from './core/bytes';
 import { encodeCharsetLossy, ENCODABLE_CHARSET_NAMES } from './core/charsets';
-import { offload } from './worker/client';
+import { bakeInWorker, offload } from './worker/client';
 
 const engine = () => import('./heavy');
 
@@ -15,9 +15,7 @@ export async function listOperations(): Promise<OperationDef[]> {
 }
 
 export async function bake(input: string, recipe: Recipe): Promise<BakeResult> {
-  return offload(input, { kind: 'bake', input, recipe }, async () =>
-    (await engine()).bake(input, recipe),
-  );
+  return bakeInWorker(input, recipe, async () => (await engine()).bake(input, recipe));
 }
 
 export async function detect(input: string): Promise<Candidate[]> {

@@ -1,77 +1,114 @@
-import type { WorkerRequest, WorkerResponse } from './engine.worker';
+import type { BakeResult, Recipe } from '../types';
+import type { StepProgress } from './engine.worker';
+import { WorkerChannel, WorkerStoppedError, type WorkerCall, type WorkerLike } from './channel';
 
-
-type Unposted<T> = T extends unknown ? Omit<T, 'id'> : never;
-export type WorkerCall = Unposted<WorkerRequest>;
+export type { WorkerCall } from './channel';
 
 export const WORKER_THRESHOLD = 64 * 1024;
 
-let worker: Worker | null = null;
-let unavailable = false;
-let nextId = 1;
+/*
+ * The worker reports each step as it starts, with the step's own budget. If no
+ * result or next step arrives within that budget, the step is stuck in
+ * synchronous code that no timer inside the worker can interrupt, so the
+ * worker is terminated. The grace covers the time messages take to arrive.
+ */
+export const WATCHDOG_GRACE_MS = 500;
 
-const pending = new Map<number, { resolve: (value: unknown) => void; reject: (reason: Error) => void }>();
-
-function ensureWorker(): Worker | null {
-  if (unavailable) return null;
-  if (worker) return worker;
-
-  if (typeof location !== 'undefined' && location.protocol === 'file:') {
-    unavailable = true;
-    return null;
-  }
-
-  try {
-    worker = new Worker(new URL('./engine.worker.ts', import.meta.url), { type: 'module' });
-
-    worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
-      const response = event.data;
-      const waiting = pending.get(response.id);
-      if (!waiting) return;
-      pending.delete(response.id);
-      if (response.ok) waiting.resolve(response.result);
-      else waiting.reject(new Error(response.error));
-    });
-
-    worker.addEventListener('error', () => {
-      for (const waiting of pending.values()) waiting.reject(new Error('The engine worker stopped.'));
-      pending.clear();
-      unavailable = true;
-      worker = null;
-    });
-
-    return worker;
-  } catch {
-    unavailable = true;
-    return null;
-  }
+function engineWorker(): WorkerLike | null {
+  if (typeof location !== 'undefined' && location.protocol === 'file:') return null;
+  if (typeof Worker === 'undefined') return null;
+  return new Worker(new URL('./engine.worker.ts', import.meta.url), { type: 'module' });
 }
 
-export async function offload<T>(
-  input: string,
-  request: WorkerCall,
-  local: () => Promise<T>,
-): Promise<T> {
-  if (input.length < WORKER_THRESHOLD) return local();
+function failed(stepIndex: number, message: string, started: number, completed: string[]): BakeResult {
+  return {
+    completedOperations: completed,
+    output: '',
+    outputType: 'text',
+    byteLength: 0,
+    durationMs: performance.now() - started,
+    error: { stepIndex, message },
+  };
+}
 
-  const instance = ensureWorker();
-  if (!instance) return local();
+export function createEngineClient(create: () => WorkerLike | null) {
+  const channel = new WorkerChannel(create);
 
-  const id = nextId++;
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      pending.set(id, {
-        resolve: (value) => resolve(value as T),
-        reject,
+  /** Analysis requests: large inputs go to the worker, and run here if it cannot. */
+  async function offload<T>(input: string, request: WorkerCall, local: () => Promise<T>): Promise<T> {
+    if (input.length < WORKER_THRESHOLD) return local();
+    const call = channel.call<T>(request);
+    if (!call) return local();
+    try {
+      return await call.result;
+    } catch {
+      return local();
+    }
+  }
+
+  /*
+   * Bakes run in the worker whatever the input size, since a small input can
+   * still reach a slow operation. Only when no worker can exist (the offline
+   * single-file build) does the recipe run on this thread. A bake that times
+   * out or stops the worker is never run again here: that would freeze the tab.
+   */
+  function bake(input: string, recipe: Recipe, local: () => Promise<BakeResult>): Promise<BakeResult> {
+    const started = performance.now();
+    const completed: string[] = [];
+    let current: StepProgress | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    return new Promise<BakeResult>((resolve) => {
+      let settled = false;
+      const finish = (result: BakeResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+
+      const call = channel.call<BakeResult>({ kind: 'bake', input, recipe }, (progress) => {
+        if (current) {
+          const at = completed.indexOf(current.opId);
+          if (at !== -1) completed.splice(at, 1);
+          completed.push(current.opId);
+        }
+        current = progress;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          channel.cancel(call!.id);
+          finish(
+            failed(
+              progress.stepIndex,
+              `${progress.name} took longer than ${progress.budgetMs}ms.`,
+              started,
+              completed,
+            ),
+          );
+        }, progress.budgetMs + WATCHDOG_GRACE_MS);
       });
-      instance.postMessage({ ...request, id } as WorkerRequest);
+
+      if (!call) {
+        settled = true;
+        resolve(local());
+        return;
+      }
+
+      call.result.then(finish, (error: unknown) => {
+        const message =
+          error instanceof WorkerStoppedError || !(error instanceof Error)
+            ? 'The engine worker stopped before the recipe finished.'
+            : error.message;
+        finish(failed(current?.stepIndex ?? 0, message, started, completed));
+      });
     });
-  } catch {
-    pending.delete(id);
-    return local();
   }
+
+  return { offload, bake, active: () => channel.active() };
 }
 
-export function workerActive(): boolean {
-  return worker !== null && !unavailable;
-}
+const client = createEngineClient(engineWorker);
+
+export const offload = client.offload;
+export const bakeInWorker = client.bake;
+export const workerActive = client.active;

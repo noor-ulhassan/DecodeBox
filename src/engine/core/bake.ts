@@ -89,6 +89,15 @@ interface Machine {
   deadline: number;
   failedAt: number | null;
   failure: string | null;
+  onStep?: BakeOptions['onStep'];
+}
+
+export interface BakeOptions {
+  /**
+   * Called as each operation starts, with the time it is allowed. The web app
+   * uses it to stop a step that overruns; the SDKs do not pass it.
+   */
+  onStep?: (step: { stepIndex: number; opId: string; name: string; budgetMs: number }) => void;
 }
 
 async function runStep(
@@ -101,12 +110,12 @@ async function runStep(
   if (!operation) throw new OperationError(`Unknown operation '${step.opId}'.`);
 
   const prepared = applyRegisters(step, machine.registers);
-  void index;
 
   const budget = operation.budgetMs ?? STEP_TIMEOUT_MS;
   if (budget > STEP_TIMEOUT_MS) {
     machine.deadline = Math.max(machine.deadline, runtime.now() + budget + 1000);
   }
+  machine.onStep?.({ stepIndex: index, opId: step.opId, name: operation.name, budgetMs: budget });
 
   return runtime.timed(() => operation.run(value, prepared.args), budget,
     () => new OperationError(operation.name + ' took longer than ' + budget + 'ms.'));
@@ -299,7 +308,7 @@ async function execute(
   return value;
 }
 
-export async function bake(input: string, recipe: Recipe): Promise<BakeResult> {
+export async function bake(input: string, recipe: Recipe, options: BakeOptions = {}): Promise<BakeResult> {
   const started = runtime.now();
   const machine: Machine = {
     completed: new Set(),
@@ -308,6 +317,7 @@ export async function bake(input: string, recipe: Recipe): Promise<BakeResult> {
     deadline: started + RECIPE_TIMEOUT_MS,
     failedAt: null,
     failure: null,
+    onStep: options.onStep,
   };
 
   try {

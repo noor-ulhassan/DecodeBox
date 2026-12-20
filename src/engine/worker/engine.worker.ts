@@ -21,14 +21,28 @@ export type WorkerRequest =
   | { id: number; kind: 'inspect'; input: string; options?: InspectOptions }
   | { id: number; kind: 'hints'; input: string; options?: Partial<CtfOptions> };
 
+/** Sent when a bake starts a step, so the page can stop a step that overruns. */
+export interface StepProgress {
+  stepIndex: number;
+  opId: string;
+  name: string;
+  budgetMs: number;
+}
+
 export type WorkerResponse =
+  | { id: number; progress: StepProgress }
   | { id: number; ok: true; result: unknown }
   | { id: number; ok: false; error: string };
 
 async function handle(request: WorkerRequest): Promise<unknown> {
   switch (request.kind) {
     case 'bake':
-      return bake(request.input, request.recipe);
+      return bake(request.input, request.recipe, {
+        onStep: (progress) => {
+          const response: WorkerResponse = { id: request.id, progress };
+          self.postMessage(response);
+        },
+      });
     case 'detect':
       return detect(request.input);
     case 'autoDecode':
